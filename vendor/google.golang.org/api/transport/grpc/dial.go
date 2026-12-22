@@ -14,10 +14,17 @@ import (
 	"net"
 	"os"
 	"strings"
+	"time"
 
+	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/credentials"
+	"cloud.google.com/go/auth/grpctransport"
+	"cloud.google.com/go/auth/oauth2adapt"
 	"cloud.google.com/go/compute/metadata"
-	"go.opencensus.io/plugin/ocgrpc"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
+	"golang.org/x/time/rate"
 	"google.golang.org/api/internal"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
@@ -35,8 +42,34 @@ const disableDirectPath = "GOOGLE_CLOUD_DISABLE_DIRECT_PATH"
 // Check env to decide if using google-c2p resolver for DirectPath traffic.
 const enableDirectPathXds = "GOOGLE_CLOUD_ENABLE_DIRECT_PATH_XDS"
 
+const (
+	defaultUniverseDomain               = "googleapis.com"
+	directPathNotEnabledReason          = "DirectPath is misconfigured. Please set the EnableDirectPath option along with the EnableDirectPathXds option."
+	directPathUnsupportedUniverseReason = "DirectPath is disabled. Non-default universe domain is not supported."
+	directPathIncompatibleCredReason    = "DirectPath is misconfigured. Please make sure the token source is fetched from GCE metadata server and the default service account is used."
+	directPathNotOnGCEReason            = "DirectPath is misconfigured. DirectPath is only available in a GCE environment."
+)
+
 // Set at init time by dial_socketopt.go. If nil, socketopt is not supported.
 var timeoutDialerOption grpc.DialOption
+
+// Log rate limiter
+var logRateLimiter = rate.Sometimes{Interval: 1 * time.Second}
+
+// Assign to var for unit test replacement
+var dialContext = grpc.DialContext
+
+// Assign to var for unit test replacement
+var dialContextNewAuth = grpctransport.Dial
+
+// Assign to var for unit test replacement
+var onGCE = metadata.OnGCE
+
+// Assign to var for unit test replacement
+var metadataUniverseDomain = fetchMetadataUniverseDomain
+
+// Assign to var for unit test replacement
+var metadataUniverseDomainTimeout = time.Second
 
 // Dial returns a GRPC connection for use communicating with a Google cloud
 // service, configured with the given ClientOptions.
@@ -47,6 +80,13 @@ func Dial(ctx context.Context, opts ...option.ClientOption) (*grpc.ClientConn, e
 	}
 	if o.GRPCConnPool != nil {
 		return o.GRPCConnPool.Conn(), nil
+	}
+	if o.IsNewAuthLibraryEnabled() {
+		pool, err := dialPoolNewAuth(ctx, true, 1, o)
+		if err != nil {
+			return nil, err
+		}
+		return pool.Connection(), nil
 	}
 	// NOTE(cbro): We removed support for option.WithGRPCConnPool (GRPCConnPoolSize)
 	// on 2020-02-12 because RoundRobin and WithBalancer are deprecated and we need to remove usages of it.
@@ -62,6 +102,13 @@ func DialInsecure(ctx context.Context, opts ...option.ClientOption) (*grpc.Clien
 	o, err := processAndValidateOpts(opts)
 	if err != nil {
 		return nil, err
+	}
+	if o.IsNewAuthLibraryEnabled() {
+		pool, err := dialPoolNewAuth(ctx, false, 1, o)
+		if err != nil {
+			return nil, err
+		}
+		return pool.Connection(), nil
 	}
 	return dial(ctx, true, o)
 }
@@ -81,6 +128,18 @@ func DialPool(ctx context.Context, opts ...option.ClientOption) (ConnPool, error
 	if o.GRPCConnPool != nil {
 		return o.GRPCConnPool, nil
 	}
+
+	if o.IsNewAuthLibraryEnabled() {
+		if o.GRPCConn != nil {
+			return &singleConnPool{o.GRPCConn}, nil
+		}
+		pool, err := dialPoolNewAuth(ctx, true, o.GRPCConnPoolSize, o)
+		if err != nil {
+			return nil, err
+		}
+		return &poolAdapter{pool}, nil
+	}
+
 	poolSize := o.GRPCConnPoolSize
 	if o.GRPCConn != nil {
 		// WithGRPCConn is technically incompatible with WithGRPCConnectionPool.
@@ -110,6 +169,144 @@ func DialPool(ctx context.Context, opts ...option.ClientOption) (ConnPool, error
 	return pool, nil
 }
 
+// dialPoolNewAuth is an adapter to call new auth library.
+func dialPoolNewAuth(ctx context.Context, secure bool, poolSize int, ds *internal.DialSettings) (grpctransport.GRPCClientConnPool, error) {
+	// honor options if set
+	var creds *auth.Credentials
+	if ds.InternalCredentials != nil {
+		creds = oauth2adapt.AuthCredentialsFromOauth2Credentials(ds.InternalCredentials)
+	} else if ds.Credentials != nil {
+		creds = oauth2adapt.AuthCredentialsFromOauth2Credentials(ds.Credentials)
+	} else if ds.AuthCredentials != nil {
+		creds = ds.AuthCredentials
+	} else if ds.TokenSource != nil {
+		credOpts := &auth.CredentialsOptions{
+			TokenProvider: oauth2adapt.TokenProviderFromTokenSource(ds.TokenSource),
+		}
+		if ds.QuotaProject != "" {
+			credOpts.QuotaProjectIDProvider = auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
+				return ds.QuotaProject, nil
+			})
+		}
+		creds = auth.NewCredentials(credOpts)
+	}
+
+	var skipValidation bool
+	// If our clients explicitly setup the credential skip validation as it is
+	// assumed correct
+	if ds.SkipValidation || ds.InternalCredentials != nil {
+		skipValidation = true
+	}
+
+	var aud string
+	if len(ds.Audiences) > 0 {
+		aud = ds.Audiences[0]
+	}
+	metadata := map[string]string{}
+	if ds.QuotaProject != "" {
+		metadata["X-goog-user-project"] = ds.QuotaProject
+	}
+	if ds.RequestReason != "" {
+		metadata["X-goog-request-reason"] = ds.RequestReason
+	}
+
+	// Defaults for older clients that don't set this value yet
+	defaultEndpointTemplate := ds.DefaultEndpointTemplate
+	if defaultEndpointTemplate == "" {
+		defaultEndpointTemplate = ds.DefaultEndpoint
+	}
+
+	var credsFile string
+	var credsJSON []byte
+	if creds == nil && !ds.NoAuth && ds.APIKey == "" {
+		var err error
+		credsFile, credsJSON, err = ds.GetAuthCredentialsWithTypeCheck()
+		if err != nil {
+			return nil, err
+		}
+	}
+	pool, err := dialContextNewAuth(ctx, secure, &grpctransport.Options{
+		DisableTelemetry:      ds.TelemetryDisabled,
+		DisableAuthentication: ds.NoAuth,
+		Endpoint:              ds.Endpoint,
+		Metadata:              metadata,
+		GRPCDialOpts:          prepareDialOptsNewAuth(ds),
+		PoolSize:              poolSize,
+		Credentials:           creds,
+		ClientCertProvider:    ds.ClientCertSource,
+		APIKey:                ds.APIKey,
+		DetectOpts: &credentials.DetectOptions{
+			Scopes:           ds.Scopes,
+			Audience:         aud,
+			CredentialsFile:  credsFile,
+			CredentialsJSON:  credsJSON,
+			UseSelfSignedJWT: !ds.IsUniverseDomainGDU(),
+			Logger:           ds.Logger,
+		},
+		InternalOptions: &grpctransport.InternalOptions{
+			EnableNonDefaultSAForDirectPath: ds.AllowNonDefaultServiceAccount,
+			EnableDirectPath:                ds.EnableDirectPath,
+			EnableDirectPathXds:             ds.EnableDirectPathXds,
+			// TODO(https://github.com/googleapis/google-cloud-go/pull/20559): Bump cloud.google.com/go/auth in go.mod once released.
+			EnableDirectPathXdsOverInterconnect: ds.EnableDirectPathXdsOverInterconnect,
+			EnableJWTWithScope:                  ds.EnableJwtWithScope,
+			AllowHardBoundTokens:                ds.AllowHardBoundTokens,
+			DefaultAudience:                     ds.DefaultAudience,
+			DefaultEndpointTemplate:             defaultEndpointTemplate,
+			DefaultMTLSEndpoint:                 ds.DefaultMTLSEndpoint,
+			DefaultScopes:                       ds.DefaultScopes,
+			SkipValidation:                      skipValidation,
+			TelemetryAttributes:                 ds.TelemetryAttributes,
+		},
+		UniverseDomain: ds.GetUniverseDomain(),
+		Logger:         ds.Logger,
+	})
+	return pool, err
+}
+
+func prepareDialOptsNewAuth(ds *internal.DialSettings) []grpc.DialOption {
+	var opts []grpc.DialOption
+	if ds.UserAgent != "" {
+		opts = append(opts, grpc.WithUserAgent(ds.UserAgent))
+	}
+
+	return append(opts, ds.GRPCDialOpts...)
+}
+
+// dryRunAsync is a wrapper for oauth2.TokenSource that performs a sync refresh
+// after an async refresh. Token generated by async refresh is not used.
+//
+// This is an EXPERIMENTAL feature and may be removed or changed in the future.
+// It is a temporary struct to determine if the async refresh
+// is working properly.
+// TODO(b/372244283): Remove after b/358175516 has been fixed
+type dryRunAsync struct {
+	asyncTokenSource oauth2.TokenSource
+	syncTokenSource  oauth2.TokenSource
+	errHandler       func()
+}
+
+// TODO(b/372244283): Remove after b/358175516 has been fixed
+func newDryRunAsync(ts oauth2.TokenSource, errHandler func()) dryRunAsync {
+	tp := auth.NewCachedTokenProvider(oauth2adapt.TokenProviderFromTokenSource(ts), nil)
+	asyncTs := oauth2adapt.TokenSourceFromTokenProvider(tp)
+	return dryRunAsync{
+		syncTokenSource:  ts,
+		asyncTokenSource: asyncTs,
+		errHandler:       errHandler,
+	}
+}
+
+// Token returns a token or an error.
+// TODO(b/372244283): Remove after b/358175516 has been fixed
+func (async dryRunAsync) Token() (*oauth2.Token, error) {
+	_, err := async.asyncTokenSource.Token()
+	if err != nil {
+		async.errHandler()
+	}
+	return async.syncTokenSource.Token()
+}
+
 func dial(ctx context.Context, insecure bool, o *internal.DialSettings) (*grpc.ClientConn, error) {
 	if o.HTTPClient != nil {
 		return nil, errors.New("unsupported HTTP client specified")
@@ -137,69 +334,81 @@ func dial(ctx context.Context, insecure bool, o *internal.DialSettings) (*grpc.C
 	// when dialing an insecure connection?
 	if !o.NoAuth && !insecure {
 		if o.APIKey != "" {
-			log.Print("API keys are not supported for gRPC APIs. Remove the WithAPIKey option from your client-creating call.")
-		}
-		creds, err := internal.Creds(ctx, o)
-		if err != nil {
-			return nil, err
-		}
+			grpcOpts = append(grpcOpts, grpc.WithPerRPCCredentials(grpcAPIKey{
+				apiKey:        o.APIKey,
+				requestReason: o.RequestReason,
+			}))
+		} else {
+			creds, err := internal.Creds(ctx, o)
+			if err != nil {
+				return nil, err
+			}
 
-		grpcOpts = append(grpcOpts,
-			grpc.WithPerRPCCredentials(grpcTokenSource{
-				TokenSource:   oauth.TokenSource{creds.TokenSource},
+			ts := creds.TokenSource
+			// TODO(b/372244283): Remove after b/358175516 has been fixed
+			if o.EnableAsyncRefreshDryRun != nil {
+				ts = newDryRunAsync(ts, o.EnableAsyncRefreshDryRun)
+			}
+			grpcOpts = append(grpcOpts, grpc.WithPerRPCCredentials(grpcTokenSource{
+				TokenSource:   oauth.TokenSource{TokenSource: ts},
 				quotaProject:  internal.GetQuotaProject(creds, o.QuotaProject),
 				requestReason: o.RequestReason,
-			}),
-		)
-
-		// Attempt Direct Path:
-		if isDirectPathEnabled(endpoint, o) && isTokenSourceDirectPathCompatible(creds.TokenSource, o) && metadata.OnGCE() {
-			// Overwrite all of the previously specific DialOptions, DirectPath uses its own set of credentials and certificates.
-			grpcOpts = []grpc.DialOption{
-				grpc.WithCredentialsBundle(grpcgoogle.NewDefaultCredentialsWithOptions(grpcgoogle.DefaultCredentialsOptions{oauth.TokenSource{creds.TokenSource}}))}
-			if timeoutDialerOption != nil {
-				grpcOpts = append(grpcOpts, timeoutDialerOption)
-			}
-			// Check if google-c2p resolver is enabled for DirectPath
-			if isDirectPathXdsUsed(o) {
-				// google-c2p resolver target must not have a port number
-				if addr, _, err := net.SplitHostPort(endpoint); err == nil {
-					endpoint = "google-c2p:///" + addr
+			}))
+			// Attempt Direct Path:
+			if reason, ok := canUseDirectPath(ctx, endpoint, creds, o); ok {
+				// Overwrite all of the previously specific DialOptions, DirectPath uses its own set of credentials and certificates.
+				grpcOpts = []grpc.DialOption{
+					grpc.WithCredentialsBundle(grpcgoogle.NewDefaultCredentialsWithOptions(
+						grpcgoogle.DefaultCredentialsOptions{
+							PerRPCCreds: oauth.TokenSource{TokenSource: creds.TokenSource},
+						})),
+				}
+				if timeoutDialerOption != nil {
+					grpcOpts = append(grpcOpts, timeoutDialerOption)
+				}
+				// Check if google-c2p resolver is enabled for DirectPath
+				if isDirectPathXdsUsed(o) {
+					// google-c2p resolver target must not have a scheme or port number.
+					if host, ok := parseDirectPathHost(endpoint); ok {
+						endpoint = "google-c2p:///" + host
+					}
 				} else {
-					endpoint = "google-c2p:///" + endpoint
+					if !strings.HasPrefix(endpoint, "dns:///") {
+						endpoint = "dns:///" + endpoint
+					}
+					grpcOpts = append(grpcOpts,
+						// For now all DirectPath go clients will be using the following lb config, but in future
+						// when different services need different configs, then we should change this to a
+						// per-service config.
+						grpc.WithDisableServiceConfig(),
+						grpc.WithDefaultServiceConfig(`{"loadBalancingConfig":[{"grpclb":{"childPolicy":[{"pick_first":{}}]}}]}`))
 				}
-			} else {
-				if !strings.HasPrefix(endpoint, "dns:///") {
-					endpoint = "dns:///" + endpoint
-				}
-				grpcOpts = append(grpcOpts,
-					// For now all DirectPath go clients will be using the following lb config, but in future
-					// when different services need different configs, then we should change this to a
-					// per-service config.
-					grpc.WithDisableServiceConfig(),
-					grpc.WithDefaultServiceConfig(`{"loadBalancingConfig":[{"grpclb":{"childPolicy":[{"pick_first":{}}]}}]}`))
+				// TODO(cbro): add support for system parameters (quota project, request reason) via chained interceptor.
+			} else if isDirectPathXdsUsed(o) && reason != "" {
+				logRateLimiter.Do(func() {
+					logDirectPathMisconfig(o, reason)
+				})
 			}
-			// TODO(cbro): add support for system parameters (quota project, request reason) via chained interceptor.
 		}
 	}
 
 	// Add tracing, but before the other options, so that clients can override the
 	// gRPC stats handler.
 	// This assumes that gRPC options are processed in order, left to right.
-	grpcOpts = addOCStatsHandler(grpcOpts, o)
+	grpcOpts = addOpenTelemetryStatsHandler(grpcOpts, o)
 	grpcOpts = append(grpcOpts, o.GRPCDialOpts...)
 	if o.UserAgent != "" {
 		grpcOpts = append(grpcOpts, grpc.WithUserAgent(o.UserAgent))
 	}
 
-	return grpc.DialContext(ctx, endpoint, grpcOpts...)
+	return dialContext(ctx, endpoint, grpcOpts...)
 }
 
-func addOCStatsHandler(opts []grpc.DialOption, settings *internal.DialSettings) []grpc.DialOption {
+func addOpenTelemetryStatsHandler(opts []grpc.DialOption, settings *internal.DialSettings) []grpc.DialOption {
 	if settings.TelemetryDisabled {
 		return opts
 	}
-	return append(opts, grpc.WithStatsHandler(&ocgrpc.ClientHandler{}))
+	return append(opts, grpc.WithStatsHandler(otelgrpc.NewClientHandler()))
 }
 
 // grpcTokenSource supplies PerRPCCredentials from an oauth.TokenSource.
@@ -229,17 +438,150 @@ func (ts grpcTokenSource) GetRequestMetadata(ctx context.Context, uri ...string)
 	return metadata, nil
 }
 
-func isDirectPathEnabled(endpoint string, o *internal.DialSettings) bool {
-	if !o.EnableDirectPath {
+// grpcAPIKey supplies PerRPCCredentials from an API Key.
+type grpcAPIKey struct {
+	apiKey string
+
+	// Additional metadata attached as headers.
+	requestReason string
+}
+
+// GetRequestMetadata gets the request metadata as a map from a grpcAPIKey.
+func (ts grpcAPIKey) GetRequestMetadata(ctx context.Context, uri ...string) (
+	map[string]string, error) {
+	metadata := map[string]string{
+		"X-goog-api-key": ts.apiKey,
+	}
+	if ts.requestReason != "" {
+		metadata["X-goog-request-reason"] = ts.requestReason
+	}
+	return metadata, nil
+}
+
+// RequireTransportSecurity indicates whether the credentials requires transport security.
+func (ts grpcAPIKey) RequireTransportSecurity() bool {
+	return true
+}
+
+func fetchMetadataUniverseDomain(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, metadataUniverseDomainTimeout)
+	defer cancel()
+	ud, err := metadata.GetWithContext(ctx, "universe/universe-domain")
+	if err != nil {
+		if _, ok := errors.AsType[metadata.NotDefinedError](err); ok {
+			return defaultUniverseDomain, nil
+		}
+		return "", err
+	}
+	ud = strings.TrimSpace(ud)
+	if ud == "" {
+		return defaultUniverseDomain, nil
+	}
+	return ud, nil
+}
+
+func parseDirectPathHost(endpoint string) (string, bool) {
+	if endpoint == "" {
+		return "", false
+	}
+	target := endpoint
+	if after, ok := strings.CutPrefix(target, "dns:///"); ok {
+		target = after
+	} else if strings.Contains(target, "://") {
+		return "", false
+	}
+	if target == "" || strings.ContainsAny(target, "/?#@ \t\r\n") {
+		return "", false
+	}
+	host := target
+	if h, _, err := net.SplitHostPort(target); err == nil { // if NO error
+		host = h
+	} else if strings.Contains(target, ":") {
+		// Reject malformed host:port targets and bare IPv6 literals.
+		return "", false
+	}
+	if host == "" {
+		return "", false
+	}
+	return host, true
+}
+
+func hasUniverseDomainHost(endpoint, universeDomain string) bool {
+	if universeDomain == "" {
 		return false
+	}
+	host, ok := parseDirectPathHost(endpoint)
+	if !ok {
+		return false
+	}
+	host = strings.ToLower(host)
+	ud := strings.ToLower(universeDomain)
+	if host == ud {
+		return true
+	}
+	return strings.HasSuffix(host, "."+ud) && len(host) > len(ud)+1 && !strings.HasPrefix(host, ".") && !strings.Contains(host, "..")
+}
+
+func canUseDirectPathWithUniverseDomain(endpoint string, o *internal.DialSettings) bool {
+	if o == nil || !o.IsUniverseDomainGDU() {
+		return false
+	}
+	return hasUniverseDomainHost(endpoint, o.GetDefaultUniverseDomain())
+}
+
+// canUseDirectPath reports whether DirectPath can be used for the dial.
+// When DirectPath cannot be used, it optionally returns a human-readable
+// warning reason explaining the rejection.
+func canUseDirectPath(ctx context.Context, endpoint string, creds *google.Credentials, o *internal.DialSettings) (string, bool) {
+	if reason, ok := checkDirectPathEnabled(endpoint, o); !ok {
+		return reason, false
+	}
+	if creds == nil || creds.TokenSource == nil {
+		return directPathIncompatibleCredReason, false
+	}
+	if !onGCE() {
+		return directPathNotOnGCEReason, false
+	}
+	defaultUD := o.GetDefaultUniverseDomain()
+	ud, err := creds.GetUniverseDomain()
+	if err != nil || strings.TrimSpace(ud) != defaultUD {
+		return directPathUnsupportedUniverseReason, false
+	}
+	if !isTokenSourceDirectPathCompatible(creds.TokenSource, o) {
+		return directPathIncompatibleCredReason, false
+	}
+	// When credentials do not carry a UniverseDomainProvider (for example,
+	// option.WithTokenSource(google.ComputeTokenSource(""))), GetUniverseDomain
+	// defaults to googleapis.com even on a non-GDU GCE VM. Verify the GCE
+	// metadata server universe domain directly and fail closed on error.
+	if creds.UniverseDomainProvider == nil {
+		mdUD, err := metadataUniverseDomain(ctx)
+		if err != nil || mdUD != defaultUD {
+			return directPathUnsupportedUniverseReason, false
+		}
+	}
+	return "", true
+}
+
+func checkDirectPathEnabled(endpoint string, o *internal.DialSettings) (string, bool) {
+	if o == nil || !o.EnableDirectPath {
+		return directPathNotEnabledReason, false
 	}
 	if !checkDirectPathEndPoint(endpoint) {
-		return false
+		return "", false
 	}
 	if strings.EqualFold(os.Getenv(disableDirectPath), "true") {
-		return false
+		return "", false
 	}
-	return true
+	if !canUseDirectPathWithUniverseDomain(endpoint, o) {
+		return directPathUnsupportedUniverseReason, false
+	}
+	return "", true
+}
+
+func isDirectPathEnabled(endpoint string, o *internal.DialSettings) bool {
+	_, ok := checkDirectPathEnabled(endpoint, o)
+	return ok
 }
 
 func isDirectPathXdsUsed(o *internal.DialSettings) bool {
@@ -252,7 +594,6 @@ func isDirectPathXdsUsed(o *internal.DialSettings) bool {
 		return true
 	}
 	return false
-
 }
 
 func isTokenSourceDirectPathCompatible(ts oauth2.TokenSource, o *internal.DialSettings) bool {
@@ -266,7 +607,7 @@ func isTokenSourceDirectPathCompatible(ts oauth2.TokenSource, o *internal.DialSe
 	if tok == nil {
 		return false
 	}
-	if o.AllowNonDefaultServiceAccount {
+	if o != nil && o.AllowNonDefaultServiceAccount {
 		return true
 	}
 	if source, _ := tok.Extra("oauth2.google.tokenSource").(string); source != "compute-metadata" {
@@ -294,6 +635,13 @@ func checkDirectPathEndPoint(endpoint string) bool {
 	}
 
 	return true
+}
+
+func logDirectPathMisconfig(o *internal.DialSettings, reason string) {
+	if !isDirectPathXdsUsed(o) || reason == "" {
+		return
+	}
+	log.Printf("WARNING: %s", reason)
 }
 
 func processAndValidateOpts(opts []option.ClientOption) (*internal.DialSettings, error) {
